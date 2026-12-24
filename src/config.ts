@@ -18,8 +18,8 @@ export const DEFAULT_GEMINI_OPENAI_BASE_URL =
  */
 export const MODELS: readonly ModelConfig[] = [
   {
-    id: "gemini-helium",
-    label: "Gemini 4 Helium",
+    id: "gemini-3.5-flash-lite",
+    label: "Gemini 3.5 flash lite",
     tier: "fast",
   },
   {
@@ -63,15 +63,27 @@ export const COMPILE_TIMEOUT_MS = 30_000;
 /** Cap error text sent back to the LLM on retry (full output is always saved to logs). */
 export const MAX_ERROR_FEEDBACK_CHARS = 12_000;
 
+/** Required top-level theorem name checked via `#print axioms`. */
+export const MAIN_THEOREM_NAME = "main_theorem";
+
+/** Only these standard Lean 4 axioms are permitted for `main_theorem`. */
+export const ALLOWED_AXIOMS: readonly string[] = Object.freeze([
+  "propext",
+  "Classical.choice",
+  "Quot.sound",
+]);
+
 export const SYSTEM_PROMPT = [
   "You are an expert Lean 4 formal verification engineer.",
   "Generate a complete, self-contained Lean 4 source file that satisfies the provided specification.",
   "Strict rules:",
-  "1. Never use `sorry` anywhere in the code or proofs.",
-  "2. Return valid Lean 4 code that compiles cleanly with zero errors.",
-  "3. Do not wrap the code in markdown fences inside the `lean_code` JSON field.",
-  "4. Include all required definitions, lemmas, and theorems in the single file.",
-  "5. When given a rejection reason or Lean 4 compiler error, fix the issue and return the full corrected Lean 4 file.",
+  `1. Declare the primary theorem at top level with the exact name \`${MAIN_THEOREM_NAME}\`.`,
+  "2. Never use `sorry`, `sorryAx`, or custom axioms anywhere in the code or proofs.",
+  `3. \`#print axioms ${MAIN_THEOREM_NAME}\` must only list axioms from [${ALLOWED_AXIOMS.join(", ")}] (or no axioms at all).`,
+  "4. Return valid Lean 4 code that compiles cleanly with zero errors.",
+  "5. Do not wrap the code in markdown fences inside the `lean_code` JSON field.",
+  "6. Include all required definitions, lemmas, and theorems in the single file.",
+  "7. When given a rejection reason or Lean 4 compiler error, fix the issue and return the full corrected Lean 4 file.",
 ].join("\n");
 
 export interface HarnessConfig {
@@ -86,6 +98,8 @@ export interface HarnessConfig {
   modelSettings: Readonly<ConstantModelSettings>;
   maxRetries: number;
   compileTimeoutMs: number;
+  mainTheoremName: string;
+  allowedAxioms: readonly string[];
 }
 
 export function parseCliArgs(argv: string[]): {
@@ -177,5 +191,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): HarnessConfi
     modelSettings: CONSTANT_MODEL_SETTINGS,
     maxRetries: MAX_RETRIES,
     compileTimeoutMs: COMPILE_TIMEOUT_MS,
+    mainTheoremName: MAIN_THEOREM_NAME,
+    allowedAxioms: ALLOWED_AXIOMS,
   };
 }

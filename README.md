@@ -47,9 +47,12 @@ For each `(model, spec)` pair:
 2. Save **every** generated Lean 4 file to `runs/<runId>/lean/<model>/<specId>/attempt-<N>.lean`.
 3. **Pre-compile `sorry` check**: Comment- and string-aware scanner checks for `\bsorry\b`. If found, the file is **rejected before compilation** and sent back to the LLM with the rejection reason and line numbers.
 4. **Hard 30-second compile timeout**: Runs `lake env lean <file>` in its own process group. If compilation exceeds `30000ms`, the process group is forcefully killed (`SIGKILL`), logged as a failure (`rejected_timeout`), and sent back to the LLM to retry.
-5. **Defense-in-depth compiler `sorry` check**: Compiler output is also scanned for `uses 'sorry'` warnings.
-6. If compilation exits with code `0` and no `sorry`, the solution is saved under its model and spec ID in **`inspect.json`** (and snapshotted to `runs/<runId>/inspect.json`).
-7. If compilation fails, the compiler error output is logged and sent back to the LLM to retry (up to 3 times).
+5. **Compiler `sorry` / `sorryAx` & `#print axioms main_theorem` check**:
+   - Compiler output is rejected if it contains `declaration uses 'sorry'` (or backtick variant) or `sorryAx`.
+   - A temporary copy appends `#print axioms main_theorem` (keeping the saved `.lean` file untouched).
+   - Rejected if `#print axioms main_theorem` fails (e.g., `main_theorem` was renamed or omitted) or lists any axiom outside `[propext, Classical.choice, Quot.sound]`.
+6. If compilation exits with code `0`, no `sorry`/`sorryAx` is detected, and `#print axioms main_theorem` passes, the solution is saved under its model and spec ID in **`inspect.json`** (and snapshotted to `runs/<runId>/inspect.json`).
+7. On any failure above, the exact reason and compiler/axiom output are logged and sent back to the LLM to retry (up to 3 times).
 
 ## Outputs & Logging
 

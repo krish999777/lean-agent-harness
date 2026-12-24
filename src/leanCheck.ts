@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 export interface CommandSpec {
   command: string;
@@ -157,12 +159,228 @@ export function containsSorry(source: string): SorryCheckResult {
 }
 
 /**
- * Checks Lean 4 compiler output for `uses 'sorry'` warnings (defense-in-depth
- * against macro-generated `sorry`).
+ * Checks Lean 4 compiler output for `declaration uses 'sorry'` / ``uses `sorry` ``
+ * or `sorryAx` (defense-in-depth against macro-generated or transitive `sorry`).
  */
 export function compilerOutputMentionsSorry(stdout: string, stderr: string): boolean {
   const combined = `${stdout}\n${stderr}`;
-  return /uses\s+['`]?sorry['`]?/i.test(combined);
+  return /declaration\s+uses\s+['`]?sorry['`]?/i.test(combined) || /\bsorryAx\b/.test(combined);
+}
+
+export interface ParsedAxiomsResult {
+  parsed: boolean;
+  axioms: string[];
+  disallowedAxioms: string[];
+  hasSorryAx: boolean;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Parses the output of `#print axioms <theoremName>` from Lean 4.
+ * Supports both:
+ * - `'main_theorem' does not depend on any axioms`
+ * - `'main_theorem' depends on axioms: [propext, Classical.choice, Quot.sound]`
+ * Uses the last matching line corresponding to the appended `#print axioms` command.
+ */
+export function parseAxiomsOutput(
+  stdout: string,
+  stderr: string,
+  theoremName: string,
+  allowedAxioms: readonly string[],
+): ParsedAxiomsResult {
+  const combined = `${stdout}\n${stderr}`;
+  const allowedSet = new Set(allowedAxioms);
+  const nameEscaped = escapeRegExp(theoremName);
+
+  const lineRegex = new RegExp(
+    `['\`]${nameEscaped}['\`]\\s+(does\\s+not\\s+depend\\s+on\\s+any\\s+axioms|depends\\s+on\\s+axioms:\\s*\\[([^\\]]*)\\])`,
+    "gi",
+  );
+
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = lineRegex.exec(combined)) !== null) {
+    lastMatch = match;
+  }
+
+  if (!lastMatch) {
+    return {
+      parsed: false,
+      axioms: [],
+      disallowedAxioms: [],
+      hasSorryAx: /\bsorryAx\b/.test(combined),
+    };
+  }
+
+  const listText = lastMatch[2];
+  const axioms =
+    listText === undefined
+      ? []
+      : listText
+          .split(",")
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0);
+
+  const disallowedAxioms = axioms.filter((ax) => !allowedSet.has(ax));
+  const hasSorryAx = axioms.includes("sorryAx") || /\bsorryAx\b/.test(combined);
+
+  return {
+    parsed: true,
+    axioms,
+    disallowedAxioms,
+    hasSorryAx,
+  };
+}
+
+export interface AxiomCheckResult {
+  passed: boolean;
+  status: "passed" | "rejected_sorry" | "rejected_missing_main_theorem" | "rejected_disallowed_axiom" | "rejected_timeout";
+  theoremName: string;
+  axioms: string[];
+  disallowedAxioms: string[];
+  compile: CompileResult;
+  failureReason: string | null;
+}
+
+/**
+ * Runs `#print axioms <theoremName>` against a temporary copy of `leanCode`
+ * without modifying the saved attempt `.lean` file.
+ */
+export async function checkMainTheoremAxioms(
+  leanCode: string,
+  options: {
+    leanBin: string;
+    timeoutMs: number;
+    theoremName: string;
+    allowedAxioms: readonly string[];
+  },
+): Promise<AxiomCheckResult> {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "lean-axioms-check-"));
+  const tmpFile = path.join(tmpDir, "check.lean");
+  const normalized = leanCode.endsWith("\n") ? leanCode : `${leanCode}\n`;
+  writeFileSync(tmpFile, `${normalized}\n#print axioms ${options.theoremName}\n`, "utf8");
+
+  let compile: CompileResult;
+  try {
+    compile = await compileLeanFile(tmpFile, {
+      leanBin: options.leanBin,
+      timeoutMs: options.timeoutMs,
+    });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const combined = `${compile.stdout}\n${compile.stderr}`.trim();
+
+  if (compile.timedOut) {
+    return {
+      passed: false,
+      status: "rejected_timeout",
+      theoremName: options.theoremName,
+      axioms: [],
+      disallowedAxioms: [],
+      compile,
+      failureReason: `Axiom check '#print axioms ${options.theoremName}' exceeded hard timeout of ${options.timeoutMs}ms (terminated after ${compile.durationMs}ms).`,
+    };
+  }
+
+  if (compilerOutputMentionsSorry(compile.stdout, compile.stderr)) {
+    return {
+      passed: false,
+      status: "rejected_sorry",
+      theoremName: options.theoremName,
+      axioms: parseAxiomsOutput(compile.stdout, compile.stderr, options.theoremName, options.allowedAxioms).axioms,
+      disallowedAxioms: parseAxiomsOutput(compile.stdout, compile.stderr, options.theoremName, options.allowedAxioms).disallowedAxioms,
+      compile,
+      failureReason: `Compiler output contains forbidden 'sorry' or 'sorryAx'.`,
+    };
+  }
+
+  if (compile.spawnError !== null) {
+    return {
+      passed: false,
+      status: "rejected_missing_main_theorem",
+      theoremName: options.theoremName,
+      axioms: [],
+      disallowedAxioms: [],
+      compile,
+      failureReason: `Failed to execute '#print axioms ${options.theoremName}': ${compile.spawnError}`,
+    };
+  }
+
+  if (compile.exitCode !== 0) {
+    return {
+      passed: false,
+      status: "rejected_missing_main_theorem",
+      theoremName: options.theoremName,
+      axioms: [],
+      disallowedAxioms: [],
+      compile,
+      failureReason:
+        `'#print axioms ${options.theoremName}' failed (exit code ${compile.exitCode}). ` +
+        `Ensure a top-level theorem named '${options.theoremName}' is declared.\n${combined}`,
+    };
+  }
+
+  const parsed = parseAxiomsOutput(
+    compile.stdout,
+    compile.stderr,
+    options.theoremName,
+    options.allowedAxioms,
+  );
+
+  if (!parsed.parsed) {
+    return {
+      passed: false,
+      status: "rejected_missing_main_theorem",
+      theoremName: options.theoremName,
+      axioms: [],
+      disallowedAxioms: [],
+      compile,
+      failureReason:
+        `Could not verify '#print axioms ${options.theoremName}' output. ` +
+        `Ensure '${options.theoremName}' is declared at top level.\n${combined}`,
+    };
+  }
+
+  if (parsed.hasSorryAx) {
+    return {
+      passed: false,
+      status: "rejected_sorry",
+      theoremName: options.theoremName,
+      axioms: parsed.axioms,
+      disallowedAxioms: parsed.disallowedAxioms,
+      compile,
+      failureReason: `'${options.theoremName}' depends on forbidden axiom 'sorryAx' (axioms: [${parsed.axioms.join(", ")}]).`,
+    };
+  }
+
+  if (parsed.disallowedAxioms.length > 0) {
+    return {
+      passed: false,
+      status: "rejected_disallowed_axiom",
+      theoremName: options.theoremName,
+      axioms: parsed.axioms,
+      disallowedAxioms: parsed.disallowedAxioms,
+      compile,
+      failureReason:
+        `'${options.theoremName}' depends on disallowed axiom(s): [${parsed.disallowedAxioms.join(", ")}]. ` +
+        `Only [${options.allowedAxioms.join(", ")}] are allowed. Full axiom list: [${parsed.axioms.join(", ")}].`,
+    };
+  }
+
+  return {
+    passed: true,
+    status: "passed",
+    theoremName: options.theoremName,
+    axioms: parsed.axioms,
+    disallowedAxioms: [],
+    compile,
+    failureReason: null,
+  };
 }
 
 /**

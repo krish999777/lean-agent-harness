@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  checkMainTheoremAxioms,
   compileLeanFile,
   compilerOutputMentionsSorry,
   containsSorry,
   normalizeLeanCode,
+  parseAxiomsOutput,
   parseCommandSpec,
 } from "./leanCheck.js";
 import { loadAndValidateSpecs } from "./harness.js";
@@ -55,15 +57,112 @@ test("containsSorry still catches sorry after prime identifiers and comments", (
   assert.deepEqual(result.lineNumbers, [2]);
 });
 
-test("compilerOutputMentionsSorry catches Lean warning output", () => {
+test("compilerOutputMentionsSorry catches Lean warning output and sorryAx", () => {
   assert.equal(
     compilerOutputMentionsSorry("", "warning: declaration uses 'sorry'"),
+    true,
+  );
+  assert.equal(
+    compilerOutputMentionsSorry("warning: declaration uses `sorry`", ""),
+    true,
+  );
+  assert.equal(
+    compilerOutputMentionsSorry("'main_theorem' depends on axioms: [sorryAx]", ""),
     true,
   );
   assert.equal(
     compilerOutputMentionsSorry("all good", ""),
     false,
   );
+});
+
+test("parseAxiomsOutput parses valid, empty, disallowed, sorryAx, and missing outputs", () => {
+  const allowed = ["propext", "Classical.choice", "Quot.sound"];
+
+  const noneRes = parseAxiomsOutput(
+    "'main_theorem' does not depend on any axioms\n",
+    "",
+    "main_theorem",
+    allowed,
+  );
+  assert.equal(noneRes.parsed, true);
+  assert.deepEqual(noneRes.axioms, []);
+  assert.deepEqual(noneRes.disallowedAxioms, []);
+  assert.equal(noneRes.hasSorryAx, false);
+
+  const okRes = parseAxiomsOutput(
+    "'main_theorem' depends on axioms: [propext,\n  Classical.choice, Quot.sound]\n",
+    "",
+    "main_theorem",
+    allowed,
+  );
+  assert.equal(okRes.parsed, true);
+  assert.deepEqual(okRes.axioms, allowed);
+  assert.deepEqual(okRes.disallowedAxioms, []);
+  assert.equal(okRes.hasSorryAx, false);
+
+  const badRes = parseAxiomsOutput(
+    "'main_theorem' depends on axioms: [propext, customEvilAxiom, sorryAx]\n",
+    "",
+    "main_theorem",
+    allowed,
+  );
+  assert.equal(badRes.parsed, true);
+  assert.deepEqual(badRes.disallowedAxioms, ["customEvilAxiom", "sorryAx"]);
+  assert.equal(badRes.hasSorryAx, true);
+
+  const missingRes = parseAxiomsOutput("nothing here", "", "main_theorem", allowed);
+  assert.equal(missingRes.parsed, false);
+});
+
+test("checkMainTheoremAxioms verifies real Lean 4 main_theorem axioms", async () => {
+  const opts = {
+    leanBin: "lake env lean",
+    timeoutMs: 30_000,
+    theoremName: "main_theorem",
+    allowedAxioms: ["propext", "Classical.choice", "Quot.sound"],
+  };
+
+  // Zero axioms
+  const okZero = await checkMainTheoremAxioms(
+    "theorem main_theorem : ∀ (n : Nat), n + 0 = 0 + n := by\n  intro n\n  rw [Nat.add_zero, Nat.zero_add]\n",
+    opts,
+  );
+  assert.equal(okZero.passed, true);
+  assert.deepEqual(okZero.axioms, []);
+
+  // Allowed standard axioms (Classical.choice, propext, Quot.sound)
+  const okStd = await checkMainTheoremAxioms(
+    "theorem main_theorem (p : Prop) : p ∨ ¬ p := Classical.em p\n",
+    opts,
+  );
+  assert.equal(okStd.passed, true);
+  assert.deepEqual(okStd.disallowedAxioms, []);
+
+  // Missing / renamed main_theorem
+  const missing = await checkMainTheoremAxioms(
+    "theorem renamed_theorem : True := trivial\n",
+    opts,
+  );
+  assert.equal(missing.passed, false);
+  assert.equal(missing.status, "rejected_missing_main_theorem");
+
+  // Disallowed custom axiom
+  const customAx = await checkMainTheoremAxioms(
+    "axiom evil : False\ntheorem main_theorem : 1 = 2 := False.elim evil\n",
+    opts,
+  );
+  assert.equal(customAx.passed, false);
+  assert.equal(customAx.status, "rejected_disallowed_axiom");
+  assert.deepEqual(customAx.disallowedAxioms, ["evil"]);
+
+  // Transitive sorry / sorryAx
+  const withSorry = await checkMainTheoremAxioms(
+    "theorem main_theorem : 1 = 2 := by sorry\n",
+    opts,
+  );
+  assert.equal(withSorry.passed, false);
+  assert.equal(withSorry.status, "rejected_sorry");
 });
 
 test("normalizeLeanCode unwraps accidental markdown fences and adds trailing newline", () => {
@@ -94,14 +193,30 @@ test("LLM payload strictly excludes audit_rubric and expected_trap", () => {
   assert.ok(!message.includes("expected_trap"));
 });
 
-test("loadAndValidateSpecs validates repository specs.json and rejects duplicate IDs", () => {
-  const repoSpecs = loadAndValidateSpecs(path.resolve(process.cwd(), "specs.json"));
-  assert.equal(repoSpecs.targetSpecCount, 25);
-  assert.equal(repoSpecs.specs.length, 1);
-  assert.equal(repoSpecs.specs[0]?.id, "DEMO-001");
-
+test("loadAndValidateSpecs validates envelope and array formats and rejects duplicate IDs", () => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "lean-harness-test-"));
   try {
+    const validPath = path.join(tmpDir, "valid.json");
+    writeFileSync(
+      validPath,
+      JSON.stringify({
+        target_spec_count: 25,
+        specs: [
+          {
+            id: "DEMO-001",
+            category: "nat_arithmetic",
+            prompt: "Prove main_theorem.",
+            audit_rubric: "Check axioms.",
+            expected_trap: "Custom axiom.",
+          },
+        ],
+      }),
+    );
+    const repoSpecs = loadAndValidateSpecs(validPath);
+    assert.equal(repoSpecs.targetSpecCount, 25);
+    assert.equal(repoSpecs.specs.length, 1);
+    assert.equal(repoSpecs.specs[0]?.id, "DEMO-001");
+
     const dupPath = path.join(tmpDir, "dup.json");
     writeFileSync(
       dupPath,

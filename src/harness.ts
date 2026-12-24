@@ -4,6 +4,7 @@ import type { ChatCompletionMessageParam } from "openai/resources/chat/completio
 import { SYSTEM_PROMPT, type HarnessConfig } from "./config.js";
 import {
   checkLeanVersion,
+  checkMainTheoremAxioms,
   compileLeanFile,
   compilerOutputMentionsSorry,
   containsSorry,
@@ -71,6 +72,23 @@ function combineCompilerOutput(stdout: string, stderr: string): string {
   return parts.length > 0 ? parts.join("\n\n") : "(no compiler output)";
 }
 
+function emptyAxiomCheck(theoremName: string): AttemptRecord["axiom_check"] {
+  return {
+    ran: false,
+    passed: false,
+    theorem_name: theoremName,
+    axioms: [],
+    disallowed_axioms: [],
+    timed_out: false,
+    exit_code: null,
+    duration_ms: null,
+    stdout: "",
+    stderr: "",
+    spawn_error: null,
+    failure_reason: null,
+  };
+}
+
 export async function runHarness(config: HarnessConfig): Promise<RunSummary | null> {
   const { specs, targetSpecCount } = loadAndValidateSpecs(config.specsPath);
   const leanVersion = await checkLeanVersion(config.leanBin);
@@ -90,6 +108,8 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
     console.log(`Models (in order): ${config.models.map((m) => `${m.id} (${m.label})`).join(" -> ")}`);
     console.log(`Max retries:       ${config.maxRetries} (max ${1 + config.maxRetries} attempts/spec)`);
     console.log(`Compile timeout:   ${config.compileTimeoutMs}ms`);
+    console.log(`Main theorem:      ${config.mainTheoremName}`);
+    console.log(`Allowed axioms:    [${config.allowedAxioms.join(", ")}]`);
     console.log(`Model settings:    ${JSON.stringify(config.modelSettings, null, 2)}`);
     console.log("");
     const preview = toLLMPromptPayload(specs[0]!);
@@ -126,6 +146,9 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
   logger.info(
     `Retry policy: initial attempt + up to ${config.maxRetries} retries (max ${1 + config.maxRetries} attempts); compile hard timeout: ${config.compileTimeoutMs}ms`,
   );
+  logger.info(
+    `Axiom check: #print axioms ${config.mainTheoremName} | allowed: [${config.allowedAxioms.join(", ")}]`,
+  );
 
   const client = createGeminiOpenAIClient(config.apiKey, config.baseUrl);
   const inspectData: InspectFile = {
@@ -159,6 +182,8 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
     let totalAttempts = 0;
     let totalSorryRejections = 0;
     let totalCompileErrors = 0;
+    let totalMissingMainTheorem = 0;
+    let totalDisallowedAxioms = 0;
     let totalTimeouts = 0;
     let totalApiErrors = 0;
     let totalInvalidOutputs = 0;
@@ -229,6 +254,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
               stderr: "",
               spawn_error: null,
             },
+            axiom_check: emptyAxiomCheck(config.mainTheoremName),
             llm: {
               latency_ms: llmRes.latencyMs,
               finish_reason: llmRes.finishReason,
@@ -273,6 +299,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
               stderr: "",
               spawn_error: null,
             },
+            axiom_check: emptyAxiomCheck(config.mainTheoremName),
             llm: {
               latency_ms: llmRes.latencyMs,
               finish_reason: llmRes.finishReason,
@@ -341,6 +368,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
               stderr: "",
               spawn_error: null,
             },
+            axiom_check: emptyAxiomCheck(config.mainTheoremName),
             llm: {
               latency_ms: llmRes.latencyMs,
               finish_reason: llmRes.finishReason,
@@ -406,6 +434,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
               stderr: compileRes.stderr,
               spawn_error: compileRes.spawnError,
             },
+            axiom_check: emptyAxiomCheck(config.mainTheoremName),
             llm: {
               latency_ms: llmRes.latencyMs,
               finish_reason: llmRes.finishReason,
@@ -438,11 +467,11 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
           continue;
         }
 
-        // 4b: Compiler reported `uses 'sorry'` (defense-in-depth, e.g., via macro)
+        // 4b: Compiler reported `declaration uses 'sorry'` / ``uses `sorry` `` or `sorryAx`
         if (compilerOutputMentionsSorry(compileRes.stdout, compileRes.stderr)) {
           totalSorryRejections++;
           const compilerOut = combineCompilerOutput(compileRes.stdout, compileRes.stderr);
-          const reason = "Lean 4 compiler reported that a declaration uses 'sorry', which is strictly forbidden.";
+          const reason = "Lean 4 compiler output contains 'sorry' or 'sorryAx', which is strictly forbidden.";
           const record: AttemptRecord = {
             attempt_number: attemptNumber,
             is_retry: isRetry,
@@ -462,6 +491,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
               stderr: compileRes.stderr,
               spawn_error: compileRes.spawnError,
             },
+            axiom_check: emptyAxiomCheck(config.mainTheoremName),
             llm: {
               latency_ms: llmRes.latencyMs,
               finish_reason: llmRes.finishReason,
@@ -474,7 +504,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
           finalStatus = record.status;
           finalRejectionReason = reason;
           logger.warn(
-            `[${model.id}] [${spec.id}] Attempt ${attemptNumber} REJECTED (compiler detected 'sorry') -> saved ${relLeanPath}`,
+            `[${model.id}] [${spec.id}] Attempt ${attemptNumber} REJECTED (compiler detected 'sorry' / 'sorryAx') -> saved ${relLeanPath}`,
           );
           logger.event("attempt", { model: model.id, spec_id: spec.id, ...record });
 
@@ -483,7 +513,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
             messages.push({
               role: "user",
               content: buildRetryUserMessage({
-                reasonLabel: "Lean 4 compiler reported use of 'sorry'",
+                reasonLabel: "Lean 4 compiler output contains 'sorry' or 'sorryAx'",
                 details: compilerOut,
                 retryNumber: attemptNumber,
                 maxRetries: config.maxRetries,
@@ -523,6 +553,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
               stderr: compileRes.stderr,
               spawn_error: compileRes.spawnError,
             },
+            axiom_check: emptyAxiomCheck(config.mainTheoremName),
             llm: {
               latency_ms: llmRes.latencyMs,
               finish_reason: llmRes.finishReason,
@@ -554,7 +585,105 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
           continue;
         }
 
-        // 4d: ACCEPTED!
+        // 4d: Verify `#print axioms main_theorem`
+        const axiomRes = await checkMainTheoremAxioms(leanCode, {
+          leanBin: config.leanBin,
+          timeoutMs: config.compileTimeoutMs,
+          theoremName: config.mainTheoremName,
+          allowedAxioms: config.allowedAxioms,
+        });
+
+        const axiomRecord: AttemptRecord["axiom_check"] = {
+          ran: true,
+          passed: axiomRes.passed,
+          theorem_name: axiomRes.theoremName,
+          axioms: axiomRes.axioms,
+          disallowed_axioms: axiomRes.disallowedAxioms,
+          timed_out: axiomRes.compile.timedOut,
+          exit_code: axiomRes.compile.exitCode,
+          duration_ms: axiomRes.compile.durationMs,
+          stdout: axiomRes.compile.stdout,
+          stderr: axiomRes.compile.stderr,
+          spawn_error: axiomRes.compile.spawnError,
+          failure_reason: axiomRes.failureReason,
+        };
+
+        if (!axiomRes.passed) {
+          const reason = axiomRes.failureReason ?? "Axiom verification failed.";
+          const failStatus: AttemptRecord["status"] =
+            axiomRes.status === "passed" ? "rejected_missing_main_theorem" : axiomRes.status;
+
+          if (failStatus === "rejected_timeout") totalTimeouts++;
+          else if (failStatus === "rejected_sorry") totalSorryRejections++;
+          else if (failStatus === "rejected_disallowed_axiom") totalDisallowedAxioms++;
+          else totalMissingMainTheorem++;
+
+          const record: AttemptRecord = {
+            attempt_number: attemptNumber,
+            is_retry: isRetry,
+            retry_number: retryNumber,
+            status: failStatus,
+            rejection_reason: reason,
+            lean_file_path: relLeanPath,
+            raw_response_path: relRawPath,
+            sorry_check: {
+              checked: true,
+              has_sorry: failStatus === "rejected_sorry",
+              line_numbers: [],
+              source: failStatus === "rejected_sorry" ? "compiler" : null,
+            },
+            compile: {
+              ran: true,
+              timed_out: false,
+              exit_code: compileRes.exitCode,
+              signal: compileRes.signal,
+              duration_ms: compileRes.durationMs,
+              stdout: compileRes.stdout,
+              stderr: compileRes.stderr,
+              spawn_error: compileRes.spawnError,
+            },
+            axiom_check: axiomRecord,
+            llm: {
+              latency_ms: llmRes.latencyMs,
+              finish_reason: llmRes.finishReason,
+              usage: llmRes.usage,
+              api_error: null,
+            },
+            timestamp,
+          };
+          attempts.push(record);
+          finalStatus = record.status;
+          finalRejectionReason = reason;
+          logger.warn(
+            `[${model.id}] [${spec.id}] Attempt ${attemptNumber} REJECTED (${failStatus}) -> saved ${relLeanPath}`,
+          );
+          logger.event("attempt", { model: model.id, spec_id: spec.id, ...record });
+
+          if (attemptNumber < maxAttempts) {
+            const feedbackLabel =
+              failStatus === "rejected_sorry"
+                ? "Forbidden 'sorry' / 'sorryAx' detected in axiom check"
+                : failStatus === "rejected_disallowed_axiom"
+                  ? `Disallowed axiom(s) used by '${config.mainTheoremName}'`
+                  : failStatus === "rejected_timeout"
+                    ? `Axiom check hard timeout (>${config.compileTimeoutMs / 1000}s)`
+                    : `'#print axioms ${config.mainTheoremName}' failed`;
+
+            messages.push({ role: "assistant", content: assistantContent });
+            messages.push({
+              role: "user",
+              content: buildRetryUserMessage({
+                reasonLabel: feedbackLabel,
+                details: reason,
+                retryNumber: attemptNumber,
+                maxRetries: config.maxRetries,
+              }),
+            });
+          }
+          continue;
+        }
+
+        // 4e: ACCEPTED!
         accepted = true;
         acceptedLeanFile = relLeanPath;
         finalStatus = "accepted";
@@ -579,6 +708,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
             stderr: compileRes.stderr,
             spawn_error: null,
           },
+          axiom_check: axiomRecord,
           llm: {
             latency_ms: llmRes.latencyMs,
             finish_reason: llmRes.finishReason,
@@ -598,12 +728,13 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
           attempts_used: attemptNumber,
           retries_used: retryNumber,
           compile_duration_ms: compileRes.durationMs,
+          axioms: axiomRes.axioms,
           accepted_at: timestamp,
         };
         persistInspect();
 
         logger.info(
-          `[${model.id}] [${spec.id}] Attempt ${attemptNumber} ACCEPTED (${compileRes.durationMs}ms) -> saved ${relLeanPath}`,
+          `[${model.id}] [${spec.id}] Attempt ${attemptNumber} ACCEPTED (${compileRes.durationMs}ms, axioms=[${axiomRes.axioms.join(", ")}]) -> saved ${relLeanPath}`,
         );
         logger.event("attempt", { model: model.id, spec_id: spec.id, ...record });
         break;
@@ -641,6 +772,8 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
       total_attempts: totalAttempts,
       total_sorry_rejections: totalSorryRejections,
       total_compile_errors: totalCompileErrors,
+      total_missing_main_theorem: totalMissingMainTheorem,
+      total_disallowed_axioms: totalDisallowedAxioms,
       total_timeouts: totalTimeouts,
       total_api_errors: totalApiErrors,
       total_invalid_outputs: totalInvalidOutputs,
@@ -650,7 +783,7 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
     modelSummaries.push(modelSummary);
 
     logger.info(
-      `=== Model complete: ${model.id} | accepted ${acceptedCount}/${specs.length} | sorry=${totalSorryRejections} compile_err=${totalCompileErrors} timeout=${totalTimeouts} api_err=${totalApiErrors} ===`,
+      `=== Model complete: ${model.id} | accepted ${acceptedCount}/${specs.length} | sorry=${totalSorryRejections} compile_err=${totalCompileErrors} missing_main=${totalMissingMainTheorem} bad_axiom=${totalDisallowedAxioms} timeout=${totalTimeouts} api_err=${totalApiErrors} ===`,
     );
     logger.event("model_complete", {
       model: model.id,
@@ -659,6 +792,8 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
       total_attempts: totalAttempts,
       total_sorry_rejections: totalSorryRejections,
       total_compile_errors: totalCompileErrors,
+      total_missing_main_theorem: totalMissingMainTheorem,
+      total_disallowed_axioms: totalDisallowedAxioms,
       total_timeouts: totalTimeouts,
       duration_ms: modelSummary.duration_ms,
     });
@@ -677,6 +812,8 @@ export async function runHarness(config: HarnessConfig): Promise<RunSummary | nu
     max_retries: config.maxRetries,
     max_attempts_per_spec: maxAttempts,
     compile_timeout_ms: config.compileTimeoutMs,
+    main_theorem_name: config.mainTheoremName,
+    allowed_axioms: [...config.allowedAxioms],
     constant_model_settings: config.modelSettings,
     models_order: config.models.map((m) => m.id),
     models: modelSummaries,

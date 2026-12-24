@@ -63,6 +63,8 @@ export type AttemptStatus =
   | "accepted"
   | "rejected_sorry"
   | "rejected_compile_error"
+  | "rejected_missing_main_theorem"
+  | "rejected_disallowed_axiom"
   | "rejected_timeout"
   | "rejected_invalid_output"
   | "rejected_api_error";
@@ -97,6 +99,20 @@ export interface AttemptRecord {
     stderr: string;
     spawn_error: string | null;
   };
+  axiom_check: {
+    ran: boolean;
+    passed: boolean;
+    theorem_name: string;
+    axioms: string[];
+    disallowed_axioms: string[];
+    timed_out: boolean;
+    exit_code: number | null;
+    duration_ms: number | null;
+    stdout: string;
+    stderr: string;
+    spawn_error: string | null;
+    failure_reason: string | null;
+  };
   llm: {
     latency_ms: number;
     finish_reason: string | null;
@@ -128,6 +144,8 @@ export interface ModelRunSummary {
   total_attempts: number;
   total_sorry_rejections: number;
   total_compile_errors: number;
+  total_missing_main_theorem: number;
+  total_disallowed_axioms: number;
   total_timeouts: number;
   total_api_errors: number;
   total_invalid_outputs: number;
@@ -147,6 +165,8 @@ export interface RunSummary {
   max_retries: number;
   max_attempts_per_spec: number;
   compile_timeout_ms: number;
+  main_theorem_name: string;
+  allowed_axioms: string[];
   constant_model_settings: ConstantModelSettings;
   models_order: string[];
   models: ModelRunSummary[];
@@ -161,6 +181,7 @@ export interface InspectEntry {
   attempts_used: number;
   retries_used: number;
   compile_duration_ms: number;
+  axioms: string[];
   accepted_at: string;
 }
 
