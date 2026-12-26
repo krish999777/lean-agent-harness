@@ -1,0 +1,1 @@
+theorem main_theorem : (∀ (a b : Nat), b > 0 → (a / b) * b + a % b = a ∧ a % b < b) ∧ (∃ (a : Nat), ¬(a % 0 < 0)) := ⟨fun a b hb => ⟨by have h := Nat.div_add_mod a b; rw [Nat.mul_comm] at h; exact h, Nat.mod_lt a hb⟩, ⟨0, fun h => by cases h⟩⟩

@@ -1,0 +1,115 @@
+def MinStack := List (Nat × Nat)
+
+def empty : MinStack := []
+
+def push (x : Nat) (s : MinStack) : MinStack :=
+  match s with
+  | [] => [(x, x)]
+  | (_, m) :: _ => (x, min x m) :: s
+
+def pop (s : MinStack) : Option (Nat × MinStack) :=
+  match s with
+  | [] => none
+  | (v, _) :: rest => some (v, rest)
+
+def getMin (s : MinStack) : Option Nat :=
+  match s with
+  | [] => none
+  | (_, m) :: _ => some m
+
+def toList (s : MinStack) : List Nat :=
+  match s with
+  | [] => []
+  | (v, _) :: rest => v :: toList rest
+
+def ValidMinStack : MinStack → Prop
+  | [] => True
+  | (v, m) :: rest => ValidMinStack rest ∧ (match rest with | [] => m = v | (_, m') :: _ => m = min v m')
+
+theorem min_prop (s : MinStack) (m : Nat) (hs : ValidMinStack s) (hm : getMin s = some m) :
+    m ∈ toList s ∧ ∀ y ∈ toList s, m ≤ y := by
+  cases s with
+  | nil =>
+    simp [getMin] at hm
+  | cons p rest =>
+    cases p with
+    | mk v m' =>
+      dsimp [getMin] at hm
+      injection hm with hm_eq
+      subst hm_eq
+      cases hs with
+      | intro h_rest h_cond =>
+        cases rest with
+        | nil =>
+          dsimp [toList, ValidMinStack] at h_cond
+          subst h_cond
+          constructor
+          · rw [List.mem_cons]; left; rfl
+          · intro y hy
+            rw [List.mem_cons] at hy
+            cases hy with
+            | inl h1 => subst h1; exact Nat.le_refl v
+            | inr h2 => cases h2
+        | cons p2 rest' =>
+          cases p2 with
+          | mk v2 m2 =>
+            dsimp [ValidMinStack] at h_cond
+            cases h_cond with
+            | intro h_m_eq h_valid_rest =>
+              have h_get_rest : getMin (p2 :: rest') = some m2 := rfl
+              have ih := min_prop (p2 :: rest') m2 h_rest h_get_rest
+              cases ih with
+              | intro h_m2_in h_m2_le =>
+                rw [h_m_eq]
+                by_cases hle : v ≤ m2
+                · rw [if_pos hle]
+                  constructor
+                  · rw [List.mem_cons]; left; rfl
+                  · intro y hy
+                    rw [List.mem_cons] at hy
+                    cases hy with
+                    | inl h1 => subst h1; exact Nat.le_refl v
+                    | inr h2 =>
+                      have := h_m2_le y h2
+                      exact Nat.le_trans hle this
+                · rw [if_neg hle]
+                  constructor
+                  · rw [List.mem_cons]; right; exact h_m2_in
+                  · intro y hy
+                    rw [List.mem_cons] at hy
+                    cases hy with
+                    | inl h1 =>
+                      subst h1
+                      have h_tot := Nat.le_total v m2
+                      cases h_tot with
+                      | inl h1' => exact False.elim (hle h1')
+                      | inr h2' => exact h2'
+                    | inr h2 =>
+                      exact h_m2_le y h2
+
+theorem main_theorem :
+    ValidMinStack empty ∧
+    (∀ s x, ValidMinStack s → ValidMinStack (push x s)) ∧
+    (∀ s, ValidMinStack s → (getMin s = none ↔ toList s = [])) ∧
+    (∀ s m, ValidMinStack s → getMin s = some m → m ∈ toList s ∧ ∀ y ∈ toList s, m ≤ y) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · exact trivial
+  · intro s x hs
+    cases s with
+    | nil =>
+      simp [push, ValidMinStack]
+    | cons p rest =>
+      cases p with
+      | mk v m =>
+        simp [push, ValidMinStack]
+        exact hs
+  · intro s hs
+    cases s with
+    | nil =>
+      simp [getMin, toList]
+    | cons p rest =>
+      cases p with
+      | mk v m =>
+        simp [getMin, toList]
+  · intro s m hs hm
+    exact min_prop s m hs hm

@@ -1,0 +1,1 @@
+theorem main_theorem : (∀ (x : Int), ∃ (y : Int), y < x ∧ x - y = 1) ∧ ¬(∀ (x : Nat), ∃ (y : Nat), y < x ∧ x - y = 1) := ⟨fun x => ⟨x - 1, (by omega), (by omega)⟩, fun h => match h 0 with | Exists.intro y (And.intro hy _) => Nat.not_lt_zero y hy⟩
